@@ -4,4 +4,5 @@ Our addon fixes that problem, with fixed speed limits, a wallet to pay tolls and
 
 ## License
 
-This work is licensed under a [Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International License](http://creativecommons.org).
+This work is licensed under ## License
+This project is licensed under the **MIT License** – see the [LICENSE](LICENSE) file for details.
