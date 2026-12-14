@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         GeoFS Navigation and Maps
+// @name         GeoFS Google Maps & NAV Addon (XC60 Cluster, OSRM Routing, Tolls & Ad Wallet)
 // @namespace    http://tampermonkey.net/
-// @version      1.0.0
+// @version      3.1.0
 // @description  Right-hand 16cm x 32cm Leaflet NAV map, road-by-road blue/gray route line, faster rerouting, Volvo XC60 engine-linked speedometer, toll & border deductions, zone-exempt speeding fines, local currency conversion, HUD license plate preview, radar flash, impoundment, and 190,000 AED max ad-gated wallet.
 // @author       GeoFS Nav Studio
 // @match        *://*.geo-fs.com/*
@@ -1087,6 +1087,7 @@
         topBar.innerHTML = `
             <input id="gfs-start-input" class="gfs-route-input" type="text" placeholder="Start (blank = live aircraft)" />
             <input id="gfs-dest-input" class="gfs-route-input" type="text" placeholder="Destination (e.g., Hatta, DXB)" />
+            <button id="gfs-start-route-btn" class="gfs-btn gfs-btn-primary" style="background:#059669;" type="button">▶ Start</button>
             <button id="gfs-go-route-btn" class="gfs-btn gfs-btn-primary" type="button">Route</button>
             <button id="gfs-clear-route-btn" class="gfs-btn gfs-btn-secondary" type="button">Clear</button>
             <button id="gfs-open-plate-btn" class="gfs-btn gfs-btn-secondary" type="button" title="Configure Country & Aircraft Nose/Hood License Plate">🚘 Plate</button>
@@ -1344,6 +1345,21 @@
         });
 
         safeAddEventListener(document.getElementById('gfs-go-route-btn'), 'click', () => {
+            planRouteFromInputs(false);
+        });
+
+        safeAddEventListener(document.getElementById('gfs-start-route-btn'), 'click', () => {
+            const startInput = document.getElementById('gfs-start-input');
+            const destInput = document.getElementById('gfs-dest-input');
+            const greenHud = document.getElementById('gfs-green-hud');
+            if (greenHud) greenHud.classList.remove('panel-hidden');
+            if (destInput && !destInput.value.trim() && !state.destCoords) {
+                destInput.value = 'Hatta, UAE';
+            }
+            if (startInput && !startInput.value.trim()) {
+                const pos = getAircraftState();
+                startInput.value = `${pos.lat.toFixed(4)}, ${pos.lon.toFixed(4)}`;
+            }
             planRouteFromInputs(false);
         });
 
@@ -2084,29 +2100,41 @@
         const fineAed = calculateSpeedingFineAed(actualSpeedKmh, limitKmh);
         const id = 'fine-' + Date.now();
         const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-        const title = `Speeding ${Math.round(actualSpeedKmh)} km/h in ${limitKmh} zone (${state.regionName})`;
+        const plateTag = `[${state.plateCountry} ${state.plateNumber}]`;
+        const title = `Speeding ${Math.round(actualSpeedKmh)} km/h in ${limitKmh} zone (${state.regionName}) • ${plateTag}`;
 
         // Play radar flash animation whenever a fine is imposed
         triggerRadarCameraFlash();
 
+        // Auto-deduct fine directly from the active plate account (no ad required for fines)
+        const canAutoDeduct = state.isLoggedIn && state.walletBalanceAed >= fineAed;
+        if (canAutoDeduct) {
+            state.walletBalanceAed -= fineAed;
+        }
+
         state.finesAndTolls.unshift({
             id,
-            title,
+            title: canAutoDeduct ? `${title} (Auto-Deducted)` : `${title} (Unpaid Balance Due)`,
             amountAed: fineAed,
             timestamp: timeStr,
-            paid: false
+            paid: canAutoDeduct
         });
 
         const latestEl = document.getElementById('gfs-latest-fine-detail');
         if (latestEl) {
-            latestEl.textContent = `Fine: ${formatLocalMoney(fineAed)} (${Math.round(actualSpeedKmh)} km/h)`;
+            latestEl.textContent = canAutoDeduct
+                ? `Auto-Deducted ${formatLocalMoney(fineAed)} on ${plateTag}`
+                : `Fine ${formatLocalMoney(fineAed)} on ${plateTag}: Insufficient Funds`;
         }
         saveCurrentPlateAccount();
-        showToast(`📸 FLASH! Speeding Fine: ${formatLocalMoney(fineAed)} (${Math.round(actualSpeedKmh)} km/h)!`, '#ef4444');
+        updateWalletHUD();
+        renderWalletModal();
 
-        // If wallet balance is insufficient to cover the imposed fine, authority impounds the vehicle
-        if (state.walletBalanceAed < fineAed) {
-            triggerVehicleImpound(`Unpaid Speeding Fine (${formatLocalMoney(fineAed)})`, fineAed);
+        if (canAutoDeduct) {
+            showToast(`📸 FLASH! ${plateTag} auto-deducted ${formatLocalMoney(fineAed)} for speeding!`, '#f59e0b');
+        } else {
+            showToast(`📸 FLASH! Speeding Fine ${formatLocalMoney(fineAed)} on ${plateTag} — insufficient balance!`, '#ef4444');
+            triggerVehicleImpound(`Unpaid Speeding Fine on ${plateTag}`, fineAed);
         }
     }
 
@@ -2228,7 +2256,6 @@
         state.finesAndTolls.forEach((item) => {
             const row = safeCreateElement('div');
             row.className = 'gfs-fine-row';
-            const adDuration = item.amountAed > 1000 ? 40 : 5;
 
             row.innerHTML = `
                 <div>
@@ -2238,8 +2265,8 @@
                 <div>
                     ${
                         item.paid
-                            ? `<span style="font-size:11px;font-weight:800;color:#34d399;">✓ PAID</span>`
-                            : `<button class="gfs-btn gfs-btn-primary gfs-pay-fine-btn" data-id="${item.id}" type="button">Pay (${adDuration}s Ad)</button>`
+                            ? `<span style="font-size:11px;font-weight:800;color:#34d399;">✓ AUTO-DEDUCTED</span>`
+                            : `<button class="gfs-btn gfs-btn-primary gfs-pay-fine-btn" data-id="${item.id}" type="button">Deduct Now</button>`
                     }
                 </div>
             `;
@@ -2252,30 +2279,32 @@
                 const target = state.finesAndTolls.find((f) => f.id === fineId);
                 if (!target || target.paid) return;
 
-                if (state.walletBalanceAed < target.amountAed) {
-                    showToast('Not enough wallet balance! Watch an ad to add funds first.', '#f59e0b');
+                if (!state.isLoggedIn) {
+                    showToast('Log into your plate account first to deduct fines.', '#f59e0b');
                     return;
                 }
 
-                const adSec = target.amountAed > 1000 ? 40 : 5;
-                startSponsoredAd(adSec, `Pay ${formatLocalMoney(target.amountAed)}`, () => {
-                    state.walletBalanceAed -= target.amountAed;
-                    target.paid = true;
+                if (state.walletBalanceAed < target.amountAed) {
+                    showToast('Insufficient plate balance! Add funds first.', '#ef4444');
+                    return;
+                }
 
-                    // Lift vehicle impound once all unpaid fines/impound fees are cleared
-                    const hasRemainingUnpaid = state.finesAndTolls.some((f) => !f.paid);
-                    if (state.isImpounded && !hasRemainingUnpaid) {
-                        state.isImpounded = false;
-                        const banner = document.getElementById('gfs-impound-banner');
-                        if (banner) banner.classList.remove('active');
-                        showToast(`✅ Vehicle released by ${state.impoundAuthority}!`, '#10b981');
-                    }
+                // Direct deduction from plate balance without watching an ad
+                state.walletBalanceAed -= target.amountAed;
+                target.paid = true;
 
-                    saveCurrentPlateAccount();
-                    updateWalletHUD();
-                    renderWalletModal();
-                    showToast(`Paid ${formatLocalMoney(target.amountAed)}!`, '#10b981');
-                });
+                const hasRemainingUnpaid = state.finesAndTolls.some((f) => !f.paid);
+                if (state.isImpounded && !hasRemainingUnpaid) {
+                    state.isImpounded = false;
+                    const banner = document.getElementById('gfs-impound-banner');
+                    if (banner) banner.classList.remove('active');
+                    showToast(`✅ Vehicle released by ${state.impoundAuthority}!`, '#10b981');
+                }
+
+                saveCurrentPlateAccount();
+                updateWalletHUD();
+                renderWalletModal();
+                showToast(`Deducted ${formatLocalMoney(target.amountAed)} from plate [${state.plateCountry} ${state.plateNumber}]!`, '#10b981');
             });
         });
     }
